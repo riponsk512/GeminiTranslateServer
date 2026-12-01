@@ -35,6 +35,69 @@ const getGeminiWsUrl = (apiVersion = "v1beta") =>
     GEMINI_API_KEY
   )}`;
 
+// Ordered Gemini 3.5 Live setup profiles:
+// If v1beta rejects any field (1007/1008), automatically steps to the next profile and locks onto the winner
+const SETUP_PROFILES = [
+  {
+    name: "v1beta_full",
+    apiVersion: "v1beta",
+    build: (targetLang) => ({
+      setup: {
+        model: GEMINI_LIVE_MODEL,
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        contextWindowCompression: {
+          triggerTokens: "0",
+          slidingWindow: { targetTokens: "0" },
+        },
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
+          translationConfig: {
+            targetLanguageCode: targetLang,
+            echoTargetLanguage: false,
+          },
+        },
+      },
+    }),
+  },
+  {
+    name: "v1alpha_native",
+    apiVersion: "v1alpha",
+    build: (targetLang) => ({
+      setup: {
+        model: GEMINI_LIVE_MODEL,
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          translationConfig: {
+            targetLanguageCode: targetLang,
+            echoTargetLanguage: false,
+          },
+        },
+      },
+    }),
+  },
+  {
+    name: "v1beta_minimal",
+    apiVersion: "v1beta",
+    build: (targetLang) => ({
+      setup: {
+        model: GEMINI_LIVE_MODEL,
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          translationConfig: {
+            targetLanguageCode: targetLang,
+          },
+        },
+      },
+    }),
+  },
+];
+
 process.on("uncaughtException", (err) => {
   console.error("⚠️ [UNCAUGHT_EXCEPTION]", err?.message || err);
 });
@@ -195,45 +258,6 @@ function closeAllParticipantSessions(participant) {
   }
 }
 
-function buildGemini35SetupPayload(targetLang, apiVersion = "v1beta") {
-  if (apiVersion === "v1alpha") {
-    return {
-      setup: {
-        model: GEMINI_LIVE_MODEL,
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          translationConfig: {
-            targetLanguageCode: targetLang,
-            echoTargetLanguage: false,
-          },
-        },
-      },
-    };
-  }
-
-  // Official Gemini 3.5 Live Translate v1beta wire schema
-  return {
-    setup: {
-      model: GEMINI_LIVE_MODEL,
-      generationConfig: {
-        responseModalities: ["AUDIO"],
-        mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
-      },
-      contextWindowCompression: {
-        triggerTokens: "0",
-        slidingWindow: { targetTokens: "0" },
-      },
-      translationConfig: {
-        targetLanguageCode: targetLang,
-      },
-      inputAudioTranscription: {},
-      outputAudioTranscription: {},
-    },
-  };
-}
-
 // ============================================================================
 // ⚡ SINGLE-UTTERANCE GEMINI 3.5 LIVE SESSION FACTORY
 // ============================================================================
@@ -241,13 +265,13 @@ function createBlankMemorySession(
   roomId,
   listenerKey,
   listener,
-  apiVersionOverride = null
+  profileIdxOverride = null
 ) {
   if (!listener || !listener.translatorEnabled || !listener.hasMinutes) {
     return null;
   }
 
-  // Strict: NO default language — user MUST explicitly pick a listen language
+  // Strict: NO default language — user MUST explicitly select a listen language
   const targetLang = String(listener.listenLang || "")
     .trim()
     .split("-")[0]
@@ -258,13 +282,16 @@ function createBlankMemorySession(
     io.to(listener.socketId).emit("gemini_session_status", {
       connected: false,
       sessionId: listener.roomSessionId,
-      error: "GEMINI_API_KEY not set on Render server",
+      error: "GEMINI_API_KEY missing on Render server",
     });
     return null;
   }
 
-  const apiVersion =
-    apiVersionOverride || listener.preferredApiVersion || "v1beta";
+  const profileIdx =
+    profileIdxOverride !== null
+      ? profileIdxOverride
+      : Number(listener.preferredProfileIdx || 0);
+  const profile = SETUP_PROFILES[profileIdx] || SETUP_PROFILES[0];
 
   const utteranceId = `utt_${Date.now()}_${Math.random()
     .toString(36)
@@ -273,7 +300,9 @@ function createBlankMemorySession(
   const sess = {
     utteranceId,
     ws: null,
-    apiVersion,
+    profileIdx,
+    profileName: profile.name,
+    apiVersion: profile.apiVersion,
     targetLang,
     isSetupComplete: false,
     hasReceivedRealSpeech: false,
@@ -289,7 +318,7 @@ function createBlankMemorySession(
     drainTimeoutTimer: null,
   };
 
-  const wsUrl = getGeminiWsUrl(apiVersion);
+  const wsUrl = getGeminiWsUrl(profile.apiVersion);
   const ws = new WebSocket(wsUrl);
   sess.ws = ws;
 
@@ -352,6 +381,7 @@ function createBlankMemorySession(
         emittedSomething = true;
         const seq = ++listener.audioSeq;
 
+        // Server-side echo shield covers network transit + full playback + room echo tail
         listener.ignoreMicUntil =
           Math.max(now, listener.ignoreMicUntil || 0) + durationMs + 1100;
 
@@ -408,7 +438,7 @@ function createBlankMemorySession(
 
   ws.on("open", () => {
     if (sess.closed) return;
-    const setupMessage = buildGemini35SetupPayload(targetLang, apiVersion);
+    const setupMessage = profile.build(targetLang);
     try {
       ws.send(JSON.stringify(setupMessage));
     } catch (e) {}
@@ -424,14 +454,23 @@ function createBlankMemorySession(
 
       if (response.setupComplete !== undefined) {
         sess.isSetupComplete = true;
-        listener.preferredApiVersion = apiVersion;
+        listener.preferredProfileIdx = profileIdx;
+        listener.profileVerified = true;
+
+        logTranslate(
+          "SETUP_OK",
+          `✅ Gemini 3.5 Live ready (${profile.name}, ->${targetLang}) for ${listener.email}`
+        );
+
         if (listener.activeSession === sess) {
           io.to(listener.socketId).emit("gemini_session_status", {
             connected: true,
             sessionId: listener.roomSessionId,
-            mode: apiVersion,
+            mode: profile.name,
             targetLanguageCode: targetLang,
           });
+          // Now that the profile is confirmed working, pre-warm 1 blank standby session
+          ensureStandbySession(roomId, listenerKey, listener);
         }
 
         if (sess.pendingInputQueue.length > 0) {
@@ -542,7 +581,7 @@ function createBlankMemorySession(
     if (sess.closed) return;
     logTranslate(
       "WS_ERROR",
-      `Session error (${apiVersion}) for ${listener.email}: ${err?.message || "error"}`
+      `Session error (${profile.name}) for ${listener.email}: ${err?.message || "error"}`
     );
   });
 
@@ -562,20 +601,30 @@ function createBlankMemorySession(
     if (failedBeforeSetup) {
       logTranslate(
         "SETUP_REJECTED",
-        `Gemini closed (${apiVersion}) before setupComplete for ${listener.email}`,
+        `Gemini closed (${profile.name}) before setupComplete for ${listener.email}`,
         { code, reason: reasonStr }
       );
 
-      // Auto-fallback between v1beta and v1alpha once if schema/version was rejected
-      if (wasActive && !apiVersionOverride && (code === 1007 || code === 1008)) {
-        const altVersion = apiVersion === "v1beta" ? "v1alpha" : "v1beta";
-        listener.preferredApiVersion = altVersion;
-        listener.activeSession = createBlankMemorySession(
+      // Step through remaining setup profiles automatically on schema/version rejection
+      if (
+        wasActive &&
+        (code === 1007 || code === 1008) &&
+        profileIdx + 1 < SETUP_PROFILES.length
+      ) {
+        const nextIdx = profileIdx + 1;
+        listener.preferredProfileIdx = nextIdx;
+        const retrySess = createBlankMemorySession(
           roomId,
           listenerKey,
           listener,
-          altVersion
+          nextIdx
         );
+        if (retrySess) {
+          // Preserve any speech queued while switching profiles
+          retrySess.pendingInputQueue = sess.pendingInputQueue.slice(0, 20);
+          retrySess.hasReceivedRealSpeech = sess.hasReceivedRealSpeech;
+          listener.activeSession = retrySess;
+        }
         return;
       }
 
@@ -583,7 +632,7 @@ function createBlankMemorySession(
         io.to(listener.socketId).emit("gemini_session_status", {
           connected: false,
           sessionId: listener.roomSessionId,
-          mode: apiVersion,
+          mode: profile.name,
           error: reasonStr || `Gemini closed (code ${code})`,
         });
       }
@@ -593,6 +642,30 @@ function createBlankMemorySession(
   sess.forceFlushAndDestroy = () => deliverSingleTranslationAndDestroy(true);
 
   return sess;
+}
+
+function ensureStandbySession(roomId, listenerKey, listener) {
+  if (
+    !listener ||
+    !listener.translatorEnabled ||
+    !listener.hasMinutes ||
+    !listener.listenLang ||
+    !listener.profileVerified
+  ) {
+    return;
+  }
+  const now = Date.now();
+  if (
+    (!listener.standbySession || listener.standbySession.closed) &&
+    now - (listener.lastStandbyCreateAt || 0) >= 1200
+  ) {
+    listener.lastStandbyCreateAt = now;
+    listener.standbySession = createBlankMemorySession(
+      roomId,
+      listenerKey,
+      listener
+    );
+  }
 }
 
 function ensureSessionPool(roomId, listenerKey) {
@@ -606,7 +679,7 @@ function ensureSessionPool(roomId, listenerKey) {
     .split("-")[0]
     .toLowerCase();
 
-  // Do NOT open Gemini sessions if disabled, out of minutes, or no language chosen yet
+  // Do NOT open Gemini sessions if disabled, out of minutes, or no language selected
   if (!listener.translatorEnabled || !listener.hasMinutes || !targetLang) {
     closeAllParticipantSessions(listener);
     return;
@@ -632,18 +705,8 @@ function ensureSessionPool(roomId, listenerKey) {
     }
   }
 
-  const now = Date.now();
-  if (
-    (!listener.standbySession || listener.standbySession.closed) &&
-    now - (listener.lastStandbyCreateAt || 0) >= 1200
-  ) {
-    listener.lastStandbyCreateAt = now;
-    listener.standbySession = createBlankMemorySession(
-      roomId,
-      listenerKey,
-      listener
-    );
-  }
+  // Only pre-warm standby once the active profile is confirmed verified (avoids duplicate setup failures)
+  ensureStandbySession(roomId, listenerKey, listener);
 }
 
 function sendAudioToSession(sess, pcmBase64, isRealSpeech = true) {
@@ -797,7 +860,8 @@ io.on("connection", (socket) => {
       translateMode: String(translateMode || "both"),
       translatorEnabled: Boolean(translatorEnabled),
       hasMinutes: Boolean(hasMinutes),
-      preferredApiVersion: "v1beta",
+      preferredProfileIdx: 0,
+      profileVerified: false,
       activeSession: null,
       standbySession: null,
       drainingSessions: new Set(),
@@ -842,6 +906,7 @@ io.on("connection", (socket) => {
     }
   });
 
+  // 🔇 REAL-TIME CLIENT PLAYBACK ECHO SHIELD
   socket.on("listener_playback_state", (payload) => {
     const meta = socketToMeta.get(socket.id);
     const roomId = payload?.roomId || meta?.roomId;
@@ -963,6 +1028,7 @@ io.on("connection", (socket) => {
     }
   });
 
+  // ADAPTIVE NOISE-FLOOR SPEECH STATE MACHINE (ZERO SILENCE HALLUCINATIONS!)
   socket.on("stream_mic_pcm_16k", (payload) => {
     const meta = socketToMeta.get(socket.id);
     const roomId = payload?.roomId || meta?.roomId;
@@ -1152,6 +1218,7 @@ app.get("/", (req, res) => {
     server: "GeminiTranslateServer",
     model: GEMINI_LIVE_MODEL,
     status: "online",
+    apiKeyConfigured: Boolean(GEMINI_API_KEY),
     activeTranslateRooms: rooms.size,
     uptimeSeconds: Math.floor(process.uptime()),
   });
@@ -1162,6 +1229,9 @@ app.get("/health", (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
+  if (!GEMINI_API_KEY) {
+    console.error("⚠️ [STARTUP] GEMINI_API_KEY is NOT set in Render Environment Variables!");
+  }
   logTranslate(
     "SERVER_START",
     `🚀 GeminiTranslateServer (${GEMINI_LIVE_MODEL}) running on 0.0.0.0:${PORT}`
