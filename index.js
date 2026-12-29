@@ -1,5 +1,5 @@
 // GeminiTranslateServer/index.js
-// Unbroken raw PCM24k streaming + 1.0s speaker hangover + 5s continuous digital silence clock
+// Low-latency 50ms input + fast 300ms hangover + immediate silence clock + seamless PCM24k relay
 require("dotenv").config();
 const express = require("express");
 const http = require("http");
@@ -32,22 +32,24 @@ const PRIMARY_LIVE_MODEL = String(
 ).trim();
 const FALLBACK_LIVE_MODEL = "models/gemini-3.5-live-translate-preview";
 
-// 100ms exact 16kHz 16-bit LE mono PCM (3200 bytes)
-const IN_FRAME_BYTES = 3200;
-const SILENT_PCM_100MS_B64 = Buffer.alloc(IN_FRAME_BYTES).toString("base64");
+// 50ms exact 16kHz 16-bit LE mono PCM (1600 bytes) for low input latency
+const IN_FRAME_BYTES = 1600;
+const SILENT_PCM_100MS_B64 = Buffer.alloc(3200).toString("base64");
 
 // 24kHz 16-bit mono RAW PCM streaming (48,000 bytes = 1 second)
-// Sent raw (no server-side mid-word fades) so the client stitches chunks seamlessly with zero seams
+// First chunk flushes fast (~100ms) for instant voice start; follow-ups stream smoothly (~300ms)
 const OUT_SAMPLE_RATE = 24000;
-const OUT_COALESCE_BYTES = 12000; // ~250ms raw 2-byte aligned packet
-const OUT_IDLE_FLUSH_MS = 120;
+const OUT_FIRST_CHUNK_BYTES = 4800; // ~100ms fast first-word start
+const OUT_STEADY_CHUNK_BYTES = 14400; // ~300ms steady raw blocks (client stitches seamlessly)
+const OUT_FIRST_IDLE_MS = 50;
+const OUT_STEADY_IDLE_MS = 90;
 
-// VAD & continuous silence clock constants
+// Fast VAD & immediate continuous digital-silence clock
 const MIN_SPEECH_RMS = 0.002;
 const MAX_ADAPTIVE_THRESHOLD = 0.0058;
-const HANGOVER_FRAMES = 10; // 1.0s natural breathing pause tolerance (stops mid-sentence cuts)
-const POST_SPEECH_SILENCE_MS = 5000; // 5s continuous digital silence flushes 100% of sentence cleanly
-const ECHO_TAIL_MS = 240;
+const HANGOVER_FRAMES = 6; // 6 x 50ms = 300ms (cuts 700ms lag before Gemini commits)
+const POST_SPEECH_SILENCE_MS = 3500; // 3.5s continuous digital silence flushes 100% of sentence
+const ECHO_TAIL_MS = 200;
 const CAPTION_RESET_IDLE_MS = 1800;
 
 const getGeminiWsUrl = (apiVersion = "v1beta") =>
@@ -110,7 +112,7 @@ function logTranslate(tag, msg, meta = null) {
 function calculatePcmBufferRms(pcmBuf) {
   if (!pcmBuf || pcmBuf.length < 4) return 0;
   const samples = Math.floor(pcmBuf.length / 2);
-  const step = Math.max(1, Math.floor(samples / 100));
+  const step = Math.max(1, Math.floor(samples / 80));
   let sumSq = 0;
   let count = 0;
   for (let i = 0; i < samples; i += step) {
@@ -134,7 +136,7 @@ function appendCaptionDelta(existing, delta, maxChars = 180) {
 }
 
 // ============================================================================
-// 🗂️ IN-MEMORY ROOMS & CONTINUOUS-CLOCK GEMINI LIVE SESSIONS
+// 🗂️ IN-MEMORY ROOMS & LOW-LATENCY GEMINI LIVE SESSIONS
 // ============================================================================
 const rooms = new Map();
 const socketToMeta = new Map();
@@ -149,19 +151,19 @@ function clearSessionOutBuffer(sess) {
   sess.outPcmBytes = 0;
 }
 
-// Hard interrupt is ONLY used when the user explicitly mutes voice or changes language
 function hardInterruptListenerPlayback(roomId, listener, sess, reason = "user_action") {
   if (!listener || !sess) return;
   clearSessionOutBuffer(sess);
 
   sess.turnId += 1;
+  sess.turnChunksSent = 0;
   sess.inputText = "";
   sess.outputText = "";
   sess.resetCaptionsOnNext = false;
 
   const now = Date.now();
   listener.playbackEndEstimateMs = now;
-  listener.ignoreMicUntil = Math.min(listener.ignoreMicUntil || now, now + 120);
+  listener.ignoreMicUntil = Math.min(listener.ignoreMicUntil || now, now + 100);
 
   io.to(listener.socketId).emit("translated_audio_interrupt", {
     roomId,
@@ -190,7 +192,7 @@ function flushSessionAudioToClient(roomId, listener, sess, isFinal = false) {
   sess.outPcmBuffers = [];
   sess.outPcmBytes = 0;
 
-  // Strict 2-byte alignment with NO mid-stream fade so client stitches chunks seamlessly
+  // Strict 2-byte alignment with NO mid-stream fade so client stitches seamlessly
   const alignedLen = mergedRaw.length - (mergedRaw.length % 2);
   if (alignedLen < 64) return;
 
@@ -201,6 +203,7 @@ function flushSessionAudioToClient(roomId, listener, sess, isFinal = false) {
     (cleanRaw.length / (OUT_SAMPLE_RATE * 2)) * 1000
   );
   const seq = ++listener.audioSeq;
+  sess.turnChunksSent += 1;
 
   const mode = listener.translateMode || "both";
   const sendSubtitles = mode !== "voice_only";
@@ -313,6 +316,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
     isSetupComplete: false,
     closed: false,
     turnId: 1,
+    turnChunksSent: 0,
     lastRealSpeechAt: 0,
     lastInputSentAt: Date.now(),
     lastAudioOutAt: 0,
@@ -371,7 +375,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
           targetLanguageCode: targetLang,
         });
 
-        // Continuous 100ms digital-silence clock advances Gemini's decoder for 5s after speech stops
+        // Immediate 100ms digital-silence clock: zero gap after speech ends!
         sess.silenceClockTimer = setInterval(() => {
           if (sess.closed || !sess.isSetupComplete) return;
           const nowTs = Date.now();
@@ -380,9 +384,9 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
 
           if (
             sess.lastRealSpeechAt > 0 &&
-            sinceRealSpeech >= 180 &&
+            sinceRealSpeech >= 95 &&
             sinceRealSpeech <= POST_SPEECH_SILENCE_MS &&
-            sinceAnyInput >= 90
+            sinceAnyInput >= 85
           ) {
             sendPcmToGemini(sess, SILENT_PCM_100MS_B64, false);
           } else if (sinceAnyInput >= 30000) {
@@ -405,11 +409,10 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
       const sc = response.serverContent || response.server_content;
       if (!sc) return;
 
-      // Soft-handle Gemini interrupt: clear unsent server buffer only,
-      // DO NOT hard-cut listener's currently playing translated word!
       if (sc.interrupted) {
         clearSessionOutBuffer(sess);
         sess.resetCaptionsOnNext = true;
+        sess.turnChunksSent = 0;
         sess.turnId += 1;
         return;
       }
@@ -419,10 +422,16 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
       const sendSubtitles = mode !== "voice_only";
       const sendAudio = mode !== "text_only";
 
+      // Reset chunk counter after a natural >1.2s audio pause so next sentence starts fast (~100ms)
+      if (now - (sess.lastAudioOutAt || 0) > 1200) {
+        sess.turnChunksSent = 0;
+      }
+
       if (sess.resetCaptionsOnNext) {
         sess.resetCaptionsOnNext = false;
         sess.inputText = "";
         sess.outputText = "";
+        sess.turnChunksSent = 0;
       }
 
       let hasNewText = false;
@@ -481,12 +490,18 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
               sess.outFlushTimer = null;
             }
 
-            if (sess.outPcmBytes >= OUT_COALESCE_BYTES) {
+            const isFirstChunk = sess.turnChunksSent === 0;
+            const targetBytes = isFirstChunk
+              ? OUT_FIRST_CHUNK_BYTES
+              : OUT_STEADY_CHUNK_BYTES;
+            const idleMs = isFirstChunk ? OUT_FIRST_IDLE_MS : OUT_STEADY_IDLE_MS;
+
+            if (sess.outPcmBytes >= targetBytes) {
               flushSessionAudioToClient(roomId, listener, sess, false);
             } else {
               sess.outFlushTimer = setTimeout(() => {
                 flushSessionAudioToClient(roomId, listener, sess, false);
-              }, OUT_IDLE_FLUSH_MS);
+              }, idleMs);
             }
           }
         }
@@ -536,6 +551,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
             timestamp: now,
           });
           sess.turnId += 1;
+          sess.turnChunksSent = 0;
           sess.resetCaptionsOnNext = true;
         }
       }
@@ -619,7 +635,7 @@ function sendPcmToGemini(sess, pcmBase64, isRealSpeech = true) {
         })
       );
     } catch (e) {}
-  } else if (isRealSpeech && sess.pendingInputQueue.length < 15) {
+  } else if (isRealSpeech && sess.pendingInputQueue.length < 20) {
     sess.pendingInputQueue.push(pcmBase64);
   }
 }
@@ -676,7 +692,9 @@ function processSpeakerPcmFrame(roomId, room, speakerKey, speaker, frameBuf) {
       speaker.hangoverLeft -= 1;
       forwardToListeners(frameB64, true);
     } else {
+      // Immediately hand off to digital silence with 0ms dead gap!
       speaker.isSpeaking = false;
+      forwardToListeners(SILENT_PCM_100MS_B64, false);
     }
   } else {
     speaker.noiseFloor = Math.min(
@@ -685,7 +703,7 @@ function processSpeakerPcmFrame(roomId, room, speakerKey, speaker, frameBuf) {
     );
     if (!Array.isArray(speaker.preRollChunks)) speaker.preRollChunks = [];
     speaker.preRollChunks.push(frameB64);
-    if (speaker.preRollChunks.length > 3) speaker.preRollChunks.shift();
+    if (speaker.preRollChunks.length > 4) speaker.preRollChunks.shift(); // 200ms pre-roll
   }
 }
 
@@ -1055,7 +1073,7 @@ app.get("/", (req, res) => {
     server: "GeminiTranslateServer",
     model: PRIMARY_LIVE_MODEL,
     fallbackModel: FALLBACK_LIVE_MODEL,
-    mode: "smooth_stitched_pcm24k_stream",
+    mode: "fast_low_latency_stitched_pcm24k",
     status: "online",
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
     activeTranslateRooms: rooms.size,
@@ -1075,6 +1093,6 @@ server.listen(PORT, "0.0.0.0", () => {
   }
   logTranslate(
     "SERVER_START",
-    `🚀 GeminiTranslateServer (${PRIMARY_LIVE_MODEL} • smooth stitched PCM24k) on 0.0.0.0:${PORT}`
+    `🚀 GeminiTranslateServer (${PRIMARY_LIVE_MODEL} • fast low-latency stitched PCM24k) on 0.0.0.0:${PORT}`
   );
 });
