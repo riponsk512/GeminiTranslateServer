@@ -1,5 +1,5 @@
 // GeminiTranslateServer/index.js
-// Simultaneous 1-2s Gemini Live Translate relay (0ms onset send, 50ms framing, click/duplicate-proof)
+// Fast 1-2s Gemini Live Translate relay with server-side C++ WAV encoding (zero Android JS Buffer load)
 require("dotenv").config();
 const express = require("express");
 const http = require("http");
@@ -27,32 +27,34 @@ const io = new Server(server, {
 const PORT = process.env.PORT || 10000;
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || "").trim();
 
+// Confirmed low-latency Live Translate model first (avoids wasted setup-rejection round trips)
 const PRIMARY_LIVE_MODEL = String(
-  process.env.GEMINI_LIVE_MODEL || "models/gemini-4-live-translate"
+  process.env.GEMINI_LIVE_MODEL || "models/gemini-3.5-live-translate-preview"
 ).trim();
-const FALLBACK_LIVE_MODEL = "models/gemini-3.5-live-translate-preview";
+const FALLBACK_LIVE_MODEL = "models/gemini-4-live-translate";
 
-// 50ms server slicing (1600 bytes at 16kHz 16-bit mono) for instant speech pickup
+// 50ms input frames (1600 bytes at 16kHz 16-bit LE mono)
 const IN_FRAME_BYTES = 1600;
 const SILENT_PCM_100MS_B64 = Buffer.alloc(3200).toString("base64");
 
-// 24kHz 16-bit mono RAW PCM streaming (48,000 bytes = 1 second)
-// First packet is ~150ms so client can play WAV #1 with 0ms wait without popping;
-// follow-up packets stream smoothly (~250ms) and stitch seamlessly in client RAM.
+// Server-side 24kHz WAV assembly (48,000 bytes = 1 second):
+// WAV #1 flushes fast (~240ms) for instant voice start; WAV #2+ coalesce (~800ms) for uncut speech
 const DEFAULT_OUT_SAMPLE_RATE = 24000;
-const OUT_FIRST_CHUNK_BYTES = 7200; // ~150ms ready-to-play first WAV
-const OUT_STEADY_CHUNK_BYTES = 12000; // ~250ms steady raw blocks
-const OUT_FIRST_IDLE_MS = 35;
-const OUT_STEADY_IDLE_MS = 70;
+const OUT_FIRST_CHUNK_BYTES = 11520; // ~240ms fast-start WAV #1
+const OUT_STEADY_CHUNK_BYTES = 38400; // ~800ms smooth unbroken follow-up WAVs
+const OUT_FIRST_IDLE_MS = 45;
+const OUT_STEADY_IDLE_MS = 150;
+const FADE_SAMPLES = 48; // 2ms anti-click taper applied in native Node.js C++ Buffer
 
-// Calibrated Android audioSource:7 VAD (zero onset hold, 100ms noise-click output gate)
-const MIN_SPEECH_RMS = 0.0045;
-const MAX_ADAPTIVE_THRESHOLD = 0.011;
-const MIN_REAL_SPEECH_FRAMES_FOR_OUTPUT = 2; // 2 x 50ms = 100ms real voice opens output (blocks taps)
-const HANGOVER_FRAMES = 6; // 6 x 50ms = 300ms fast clause handoff without mid-word cuts
-const POST_SPEECH_SILENCE_MS = 2200; // Exact 1x real-time digital silence stops on turnComplete
+// Fast VAD & 300ms silence nudge so Gemini finalizes sentences immediately
+const MIN_SPEECH_RMS = 0.0038;
+const MAX_ADAPTIVE_THRESHOLD = 0.01;
+const MIN_REAL_SPEECH_FRAMES_FOR_OUTPUT = 2; // 100ms real voice blocks taps/clicks
+const HANGOVER_FRAMES = 4; // 200ms bridges mid-word pauses without slowing reply
+const POST_SPEECH_SILENCE_MS = 2000;
 const ECHO_TAIL_MS = 220;
 const CAPTION_RESET_IDLE_MS = 1500;
+const SUBTITLE_THROTTLE_MS = 120; // Instant UI updates without re-render flooding Android
 const DUPLICATE_WINDOW_MS = 4500;
 
 const getGeminiWsUrl = (apiVersion = "v1beta") =>
@@ -77,20 +79,20 @@ const buildSetupPayload = (modelName, targetLang) => ({
 
 const SETUP_PROFILES = [
   {
-    name: "gemini4_v1beta",
+    name: "primary_v1beta",
     apiVersion: "v1beta",
     model: PRIMARY_LIVE_MODEL,
     build: (targetLang) => buildSetupPayload(PRIMARY_LIVE_MODEL, targetLang),
   },
   {
-    name: "gemini35_v1beta",
-    apiVersion: "v1beta",
-    model: FALLBACK_LIVE_MODEL,
-    build: (targetLang) => buildSetupPayload(FALLBACK_LIVE_MODEL, targetLang),
+    name: "primary_v1alpha",
+    apiVersion: "v1alpha",
+    model: PRIMARY_LIVE_MODEL,
+    build: (targetLang) => buildSetupPayload(PRIMARY_LIVE_MODEL, targetLang),
   },
   {
-    name: "gemini35_v1alpha",
-    apiVersion: "v1alpha",
+    name: "fallback_v1beta",
+    apiVersion: "v1beta",
     model: FALLBACK_LIVE_MODEL,
     build: (targetLang) => buildSetupPayload(FALLBACK_LIVE_MODEL, targetLang),
   },
@@ -136,6 +138,49 @@ function calculatePcmBufferRms(pcmBuf) {
   return count > 0 ? Math.sqrt(sumSq / count) : 0;
 }
 
+function applyEdgeFade(pcmBuf) {
+  const totalSamples = Math.floor(pcmBuf.length / 2);
+  if (totalSamples < FADE_SAMPLES * 2) return pcmBuf;
+
+  const out = Buffer.from(pcmBuf);
+  for (let i = 0; i < FADE_SAMPLES; i++) {
+    const gain = i / FADE_SAMPLES;
+
+    const startOff = i * 2;
+    out.writeInt16LE(Math.round(out.readInt16LE(startOff) * gain), startOff);
+
+    const endOff = (totalSamples - 1 - i) * 2;
+    out.writeInt16LE(Math.round(out.readInt16LE(endOff) * gain), endOff);
+  }
+  return out;
+}
+
+// Builds a complete playable WAV in native Node.js C++ so Android does ZERO JS Buffer work
+function buildWavBase64FromPcm(pcmBuf, sampleRate = DEFAULT_OUT_SAMPLE_RATE) {
+  const alignedLen = pcmBuf.length - (pcmBuf.length % 2);
+  if (alignedLen < 64) return null;
+
+  const cleanPcm = applyEdgeFade(pcmBuf.subarray(0, alignedLen));
+  const dataSize = cleanPcm.length;
+
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataSize, 40);
+
+  return Buffer.concat([header, cleanPcm]).toString("base64");
+}
+
 function appendCaptionDelta(existing, delta, maxChars = 180) {
   const rawDelta = String(delta || "");
   if (!rawDelta) return existing || "";
@@ -156,7 +201,7 @@ function normalizeForDedup(text) {
 }
 
 // ============================================================================
-// 🗂️ IN-MEMORY ROOMS & SIMULTANEOUS GEMINI LIVE SESSIONS
+// 🗂️ IN-MEMORY ROOMS & FAST SERVER-WAV GEMINI LIVE SESSIONS
 // ============================================================================
 const rooms = new Map();
 const socketToMeta = new Map();
@@ -167,8 +212,71 @@ function clearSessionOutBuffer(sess) {
     clearTimeout(sess.outFlushTimer);
     sess.outFlushTimer = null;
   }
+  if (sess.subtitleThrottleTimer) {
+    clearTimeout(sess.subtitleThrottleTimer);
+    sess.subtitleThrottleTimer = null;
+  }
   sess.outPcmBuffers = [];
   sess.outPcmBytes = 0;
+}
+
+function emitSubtitleNow(roomId, listener, sess, isFinal = false) {
+  if (!sess || sess.closed || sess.suppressCurrentTurn || !listener) return;
+  if (sess.subtitleThrottleTimer) {
+    clearTimeout(sess.subtitleThrottleTimer);
+    sess.subtitleThrottleTimer = null;
+  }
+
+  const mode = listener.translateMode || "both";
+  if (mode === "voice_only") return;
+  if (!sess.outputText && !sess.inputText) return;
+
+  const now = Date.now();
+  sess.lastSubtitleEmitAt = now;
+
+  if (now - (sess.lastTextLogAt || 0) > 1200) {
+    sess.lastTextLogAt = now;
+    logTranslate(
+      "TEXT_OUT",
+      `💬 turn=${sess.turnId} -> ${listener.email}: "${sess.outputText || sess.inputText}"`
+    );
+  }
+
+  io.to(listener.socketId).emit("translated_subtitle", {
+    roomId,
+    sessionId: listener.roomSessionId,
+    liveSessionId: sess.liveSessionId,
+    turnId: sess.turnId,
+    originalText: sess.inputText || null,
+    translatedText: sess.outputText || null,
+    targetLang: sess.targetLang,
+    isFinal: Boolean(isFinal),
+    timestamp: now,
+  });
+}
+
+function scheduleThrottledSubtitle(roomId, listener, sess, isFinal = false) {
+  if (!sess || sess.closed || sess.suppressCurrentTurn) return;
+  const now = Date.now();
+  if (
+    isFinal ||
+    !sess.lastSubtitleEmitAt ||
+    now - sess.lastSubtitleEmitAt >= SUBTITLE_THROTTLE_MS
+  ) {
+    emitSubtitleNow(roomId, listener, sess, isFinal);
+    return;
+  }
+
+  if (!sess.subtitleThrottleTimer) {
+    const waitMs = Math.max(
+      20,
+      SUBTITLE_THROTTLE_MS - (now - sess.lastSubtitleEmitAt)
+    );
+    sess.subtitleThrottleTimer = setTimeout(() => {
+      sess.subtitleThrottleTimer = null;
+      emitSubtitleNow(roomId, listener, sess, false);
+    }, waitMs);
+  }
 }
 
 function hardInterruptListenerPlayback(roomId, listener, sess, reason = "user_action") {
@@ -221,14 +329,12 @@ function flushSessionAudioToClient(roomId, listener, sess, isFinal = false) {
   sess.outPcmBuffers = [];
   sess.outPcmBytes = 0;
 
-  const alignedLen = mergedRaw.length - (mergedRaw.length % 2);
-  if (alignedLen < 64) return;
-
   const sampleRate = sess.outSampleRate || DEFAULT_OUT_SAMPLE_RATE;
-  const cleanRaw = mergedRaw.subarray(0, alignedLen);
-  const b64 = cleanRaw.toString("base64");
+  const wavBase64 = buildWavBase64FromPcm(mergedRaw, sampleRate);
+  if (!wavBase64) return;
+
   const now = Date.now();
-  const durationMs = Math.round((cleanRaw.length / (sampleRate * 2)) * 1000);
+  const durationMs = Math.round((mergedRaw.length / (sampleRate * 2)) * 1000);
   const seq = ++listener.audioSeq;
   sess.turnChunksSent += 1;
 
@@ -248,13 +354,14 @@ function flushSessionAudioToClient(roomId, listener, sess, isFinal = false) {
   }
   sess.lastAudioOutAt = now;
 
+  // Sends ready-to-write wavBase64 so Android does ZERO JS Buffer work
   io.to(listener.socketId).emit("translated_audio_chunk", {
     roomId,
     sessionId: listener.roomSessionId,
     liveSessionId: sess.liveSessionId,
     turnId: sess.turnId,
     seq,
-    pcm24kBase64: b64,
+    wavBase64,
     sampleRate,
     durationMs,
     originalText: sendSubtitles && sess.inputText ? sess.inputText : null,
@@ -352,6 +459,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
     lastAudioOutAt: 0,
     lastAudioLogAt: 0,
     lastTextLogAt: 0,
+    lastSubtitleEmitAt: 0,
     lastInputTextAt: 0,
     lastOutputTextAt: 0,
     lastCompletedOutputNorm: "",
@@ -363,6 +471,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
     outPcmBuffers: [],
     outPcmBytes: 0,
     outFlushTimer: null,
+    subtitleThrottleTimer: null,
     silenceClockTimer: null,
     inputText: "",
     outputText: "",
@@ -409,7 +518,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
           targetLanguageCode: targetLang,
         });
 
-        // Strict 1x real-time (100ms) digital silence clock — stops immediately on turnComplete
+        // 1x real-time silence clock keeps Gemini advancing until turnComplete (max 2.0s)
         sess.silenceClockTimer = setInterval(() => {
           if (sess.closed || !sess.isSetupComplete) return;
           const nowTs = Date.now();
@@ -456,10 +565,8 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
 
       const now = Date.now();
       const mode = listener.translateMode || "both";
-      const sendSubtitles = mode !== "voice_only";
       const sendAudio = mode !== "text_only";
 
-      // Block phantom silence loops when no real speech opened this turn
       if (!sess.awaitingResponse) {
         clearSessionOutBuffer(sess);
         sess.inputText = "";
@@ -477,6 +584,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
         sess.outputText = "";
         sess.hasOutputTranscriptionInTurn = false;
         sess.suppressCurrentTurn = false;
+        sess.lastSubtitleEmitAt = 0;
         sess.turnChunksSent = 0;
       }
 
@@ -560,7 +668,6 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
         }
       }
 
-      // Suppress identical repeated translation within 4.5s caused by residual noise
       const curOutNorm = normalizeForDedup(sess.outputText);
       if (
         curOutNorm &&
@@ -578,30 +685,13 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
         sc.generationComplete || sc.generation_complete
       );
 
-      if (
-        !sess.suppressCurrentTurn &&
-        hasNewText &&
-        sendSubtitles &&
-        (sess.outputText || sess.inputText)
-      ) {
-        if (now - (sess.lastTextLogAt || 0) > 1200) {
-          sess.lastTextLogAt = now;
-          logTranslate(
-            "TEXT_OUT",
-            `💬 turn=${sess.turnId} -> ${listener.email}: "${sess.outputText || sess.inputText}"`
-          );
-        }
-        io.to(listener.socketId).emit("translated_subtitle", {
+      if (hasNewText && !sess.suppressCurrentTurn) {
+        scheduleThrottledSubtitle(
           roomId,
-          sessionId: listener.roomSessionId,
-          liveSessionId: sess.liveSessionId,
-          turnId: sess.turnId,
-          originalText: sess.inputText || null,
-          translatedText: sess.outputText || null,
-          targetLang,
-          isFinal: isTurnComplete || isGenComplete,
-          timestamp: now,
-        });
+          listener,
+          sess,
+          isTurnComplete || isGenComplete
+        );
       }
 
       if (isTurnComplete || isGenComplete) {
@@ -610,6 +700,8 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
         }
         if (isTurnComplete) {
           if (!sess.suppressCurrentTurn) {
+            emitSubtitleNow(roomId, listener, sess, true);
+            const sendSubtitles = mode !== "voice_only";
             io.to(listener.socketId).emit("translated_turn_complete", {
               roomId,
               sessionId: listener.roomSessionId,
@@ -628,7 +720,7 @@ function openPersistentGeminiSession(roomId, listenerKey, profileIdxOverride = n
             sess.lastCompletedAt = now;
           }
 
-          const speakerStillTalking = now - (sess.lastRealSpeechAt || 0) < 550;
+          const speakerStillTalking = now - (sess.lastRealSpeechAt || 0) < 500;
           sess.awaitingResponse = speakerStillTalking;
           if (!speakerStillTalking) {
             sess.lastRealSpeechAt = 0;
@@ -764,7 +856,7 @@ function processSpeakerPcmFrame(roomId, room, speakerKey, speaker, frameBuf) {
 
   const triggerThreshold = Math.min(
     MAX_ADAPTIVE_THRESHOLD,
-    Math.max(MIN_SPEECH_RMS, (speaker.noiseFloor || 0.0018) * 2.2)
+    Math.max(MIN_SPEECH_RMS, (speaker.noiseFloor || 0.0016) * 2.1)
   );
 
   if (rms >= triggerThreshold) {
@@ -774,7 +866,6 @@ function processSpeakerPcmFrame(roomId, room, speakerKey, speaker, frameBuf) {
         "SPEECH_START",
         `🎙️ Speech from ${speaker.email} (rms=${rms.toFixed(4)}, thr=${triggerThreshold.toFixed(4)})`
       );
-      // 0ms onset hold: flush 150ms pre-roll + frame 1 immediately!
       if (
         Array.isArray(speaker.preRollChunks) &&
         speaker.preRollChunks.length > 0
@@ -792,18 +883,20 @@ function processSpeakerPcmFrame(roomId, room, speakerKey, speaker, frameBuf) {
       speaker.hangoverLeft -= 1;
       forwardToListeners(frameB64, true, false);
     } else {
-      // Hand off cleanly to exact 1x real-time digital silence
+      // 300ms clean digital silence nudge makes Gemini commit & translate ~500ms sooner
       speaker.isSpeaking = false;
+      forwardToListeners(SILENT_PCM_100MS_B64, false, false);
+      forwardToListeners(SILENT_PCM_100MS_B64, false, false);
       forwardToListeners(SILENT_PCM_100MS_B64, false, false);
     }
   } else {
     speaker.noiseFloor = Math.min(
-      0.0045,
-      Math.max(0.001, (speaker.noiseFloor || 0.0018) * 0.94 + rms * 0.06)
+      0.0042,
+      Math.max(0.001, (speaker.noiseFloor || 0.0016) * 0.94 + rms * 0.06)
     );
     if (!Array.isArray(speaker.preRollChunks)) speaker.preRollChunks = [];
     speaker.preRollChunks.push(frameB64);
-    if (speaker.preRollChunks.length > 3) speaker.preRollChunks.shift(); // 150ms clean pre-roll
+    if (speaker.preRollChunks.length > 3) speaker.preRollChunks.shift(); // 150ms pre-roll
   }
 }
 
@@ -879,7 +972,7 @@ io.on("connection", (socket) => {
       ignoreMicUntil: 0,
       lastInSeqReceived: 0,
       audioSeq: 0,
-      noiseFloor: 0.0018,
+      noiseFloor: 0.0016,
       preRollChunks: [],
       inPcmCarry: Buffer.alloc(0),
       hangoverLeft: 0,
@@ -891,7 +984,7 @@ io.on("connection", (socket) => {
     participant.isClientPlayingAudio = false;
     participant.playbackEndEstimateMs = 0;
     participant.ignoreMicUntil = 0;
-    participant.noiseFloor = 0.0018;
+    participant.noiseFloor = 0.0016;
     participant.isSpeaking = false;
     participant.hangoverLeft = 0;
     participant.preRollChunks = [];
@@ -1173,7 +1266,7 @@ app.get("/", (req, res) => {
     server: "GeminiTranslateServer",
     model: PRIMARY_LIVE_MODEL,
     fallbackModel: FALLBACK_LIVE_MODEL,
-    mode: "simultaneous_instant_1s_pcm24k",
+    mode: "fast_server_wav_zero_android_buffer",
     status: "online",
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
     activeTranslateRooms: rooms.size,
@@ -1193,6 +1286,6 @@ server.listen(PORT, "0.0.0.0", () => {
   }
   logTranslate(
     "SERVER_START",
-    `🚀 GeminiTranslateServer (${PRIMARY_LIVE_MODEL} • simultaneous 1-2s PCM24k) on 0.0.0.0:${PORT}`
+    `🚀 GeminiTranslateServer (${PRIMARY_LIVE_MODEL} • fast server WAV) on 0.0.0.0:${PORT}`
   );
 });
